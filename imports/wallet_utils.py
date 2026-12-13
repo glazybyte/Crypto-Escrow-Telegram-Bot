@@ -1,4 +1,5 @@
-import inspect
+import inspect, requests
+from decimal import Decimal
 from globalState import GlobalState
 def generateWallet(action_id: str, bot_state: GlobalState):
     caller_frame = inspect.stack()[1]
@@ -31,32 +32,45 @@ def generateWallet(action_id: str, bot_state: GlobalState):
         bot_state.save_wallet_info(action_id, wallet['mnemonic'], wallet['private_key'], wallet['address'], 'DOGE', inspect.getmodule(caller_frame[0]).__name__.split('.')[1])
         return wallet['address']
 
-def sendtrans(bot_state: GlobalState, action_id: str):
-    tradeDetails = {}
-    if action_id.startswith('TRADE'):
-        tradeDetails = bot_state.get_var(action_id)
-    elif action_id.startswith('TXID'):
-        tradeDetails = bot_state.get_tx_var(action_id)
-        tradeDetails['sellerAddress'] = bot_state.get_item_details(tradeDetails['item_id'])['sellerAddress']
-        bot_state.set_tx_var(action_id, tradeDetails)
-    else:
-        print(f"Invalid action id supplied: {action_id}")
-        return False
-    if tradeDetails['currency'] =='LTC':
-        import imports.ltctransactionsender as ms
-        ms.send_transaction(bot_state, action_id)
-    elif tradeDetails['currency'] == 'USDT (Solana)':
-        from imports.usdt_sol_sender import send_usdt_sol_transaction
-        send_usdt_sol_transaction(action_id=action_id, bot_state=bot_state)
-    elif tradeDetails['currency'] == 'SOL (Solana)':
-        from imports.simple_sol_to_sol_sender import simple_sol_to_sol_transaction
-        simple_sol_to_sol_transaction(action_id=action_id, bot_state=bot_state)
-    elif tradeDetails['currency'] == 'USDT (BSC Bep-20)':
-        from imports.usdt_bnb_sender import usdt_bnb_transaction
-        usdt_bnb_transaction(action_id, bot_state)
-    elif tradeDetails['currency'] == 'BNB (BSC Bep-20)':
-        from imports.simple_bnb_transaction import send_bnb_transaction
-        send_bnb_transaction(action_id, bot_state)
-    elif tradeDetails['currency'] == 'DOGE':
-        from imports.doge_transaction_sender import send_transaction
-        send_transaction(bot_state, action_id)
+def escrow_wallet_has_funds(address: str, currency: str) -> bool:
+    """True if a payment has reached the escrow wallet. LTC and DOGE count unconfirmed payments,
+    Solana only sees finalized ones (a few seconds behind).
+    Raises if the network could not be checked, so callers never mistake "unknown" for "empty"."""
+    if currency in ('LTC', 'DOGE'):
+        if currency == 'LTC':
+            from imports.ltc_transaction_checker import ltcTransactionChecker as check
+        else:
+            from imports.doge_transaction_checker import dogeTransactionChecker as check
+        result = check(address)[0]
+        if result['code'] == 'error':
+            raise RuntimeError(result['message'])
+        return result['amount'] + result['pending'] > 0
+    return escrow_balance(address, currency) > 0
+
+def escrow_balance(address: str, currency: str) -> Decimal:
+    """What the escrow wallet holds right now, in the trade's currency. Raises if it could not be checked."""
+    if currency in ('LTC', 'DOGE'):
+        # final_balance already leaves out money we are sending away
+        response = requests.get(f"https://api.blockcypher.com/v1/{currency.lower()}/main/addrs/{address}/balance", timeout=15)
+        response.raise_for_status()
+        return Decimal(response.json()['final_balance']) / Decimal(10 ** 8)
+    if currency in ('SOL (Solana)', 'USDT (Solana)'):
+        from imports.solwalletbalance import get_finalized_sol_balance, USDT_MINT_ADDRESS
+        try:
+            token = USDT_MINT_ADDRESS if currency == 'USDT (Solana)' else None
+            return Decimal(get_finalized_sol_balance(address, token)[0]['amount'])
+        except Exception as e:
+            # A wallet that never received USDT has no token account yet
+            if token and 'could not find account' in str(e):
+                return Decimal(0)
+            raise
+    if currency in ('BNB (BSC Bep-20)', 'USDT (BSC Bep-20)'):
+        from imports.bsc_wallet_balance import get_finalized_bsc_balance, USDT_CONTRACT_ADDRESS
+        token = USDT_CONTRACT_ADDRESS if currency == 'USDT (BSC Bep-20)' else None
+        return Decimal(get_finalized_bsc_balance(address, token, confirmations=0)[0]['amount'])
+    raise ValueError(f"Unknown currency: {currency}")
+
+def escrow_transfers_sent(address: str) -> int:
+    """How many transfers a BSC escrow wallet has made."""
+    from imports.bsc_wallet_balance import web3
+    return web3.eth.get_transaction_count(web3.to_checksum_address(address))

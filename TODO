@@ -8,7 +8,10 @@ Command	Description
 /ban <user_id> <reason>         Ban a user from using escrow services
 /unban <user_id> <reason>       Unban a user
 /broadcast <message>            Send a message to all users
-/refund <trade_id> <reason>     Refund escrow funds
+/refund <trade_id> <reason>     Refund escrow funds (Take input for address of buyer)
+/txwallet <trade_id>            Displays Escrow Wallet keys and Current Balance of Es Wallet (Should redract the message after it)
+/retrytx <trade_id>             (first need to check if trade is complete, if not then display error asking for prompt to mod if still wanna proceed to release fund)
+
 
 add TON network
 add TRON network

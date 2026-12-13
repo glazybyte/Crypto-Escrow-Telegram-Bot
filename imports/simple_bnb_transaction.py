@@ -1,96 +1,82 @@
-from web3 import Web3
+import time
 from decimal import Decimal
-from globalState import GlobalState
-import time, os
 from web3 import Web3
-from imports.utils import private_key_to_bsc_address
-from imports.utils import log_message
+from imports.payouts import PayoutError
+from imports.utils import log_message, private_key_to_bsc_address
 
-def send_bnb(sender, sender_pk, recipients, amounts, log_file, empty_wallet=False, max_gas_price_gwei=1, retries=3, delay=5):
-    BSC_RPC_URL = "https://bsc-dataseed.binance.org/"
+BSC_RPC_URL = "https://bsc-dataseed.binance.org/"
+GAS_LIMIT = 21_000
+MAX_GAS_PRICE_GWEI = 1
+
+def get_gas_price(web3):
+    return min(web3.eth.gas_price, web3.to_wei(MAX_GAS_PRICE_GWEI, 'gwei'))
+
+def send_step(web3, private_key, step, build_tx, record, steps, log_file, retries=3, delay=5):
+    """Makes transfer number `step` of an escrow wallet exactly once and returns its hash.
+
+    Escrow wallets are new and only used for this, so transfer N always uses nonce N. The network
+    accepts each nonce once, which makes it safe to call this again after any kind of failure.
+    """
+    sender = private_key_to_bsc_address(private_key)
+    error = None
+    for attempt in range(retries):
+        if attempt:
+            time.sleep(delay)
+        try:
+            if web3.eth.get_transaction_count(sender) > step:
+                return find_transfer(web3, steps.get(str(step), []), step)
+            tx = {**build_tx(), 'nonce': step, 'chainId': 56}
+            signed_tx = web3.eth.account.sign_transaction(tx, private_key)
+            tx_hash = web3.to_hex(signed_tx.hash)
+            record(step, tx_hash) # before sending, so it is known even if the reply gets lost
+            web3.eth.send_raw_transaction(signed_tx.raw_transaction)
+            receipt = web3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
+        except PayoutError:
+            raise
+        except Exception as e:
+            error = e
+            log_message(f"⚠️ Transfer {step + 1}, attempt {attempt + 1}/{retries} failed: {e}", log_file)
+            continue
+        if receipt['status'] != 1:
+            raise PayoutError(f"Transfer {step + 1} was reverted by the network: {tx_hash}")
+        log_message(f"✅ Transfer {step + 1} confirmed: {tx_hash}", log_file)
+        return tx_hash
+    raise PayoutError(f"Transfer {step + 1} failed: {error}")
+
+def find_transfer(web3, hashes, step):
+    """The transfer already happened. Find out which attempt it was and whether it worked."""
+    for tx_hash in hashes:
+        try:
+            receipt = web3.eth.get_transaction_receipt(tx_hash)
+        except Exception:
+            continue # this attempt never made it
+        if receipt['status'] != 1:
+            raise PayoutError(f"Transfer {step + 1} was reverted by the network: {tx_hash}")
+        return tx_hash
+    raise Exception(f"transfer was already made, but its receipt was not found")
+
+def bnb_transfer(web3, recipient, amount_wei):
+    return {'to': Web3.to_checksum_address(recipient), 'value': amount_wei, 'gas': GAS_LIMIT, 'gasPrice': get_gas_price(web3)}
+
+def empty_wallet(web3, sender, recipient):
+    """Transfer of everything that is left after paying for gas."""
+    tx = bnb_transfer(web3, recipient, 0)
+    tx['value'] = web3.eth.get_balance(sender) - tx['gas'] * tx['gasPrice']
+    if tx['value'] <= 0:
+        raise Exception("not enough balance left to pay for gas")
+    return tx
+
+def send_bnb_transaction(address, private_key, recipient_address, tradeDetails, fee_wallet_key, record, steps):
+    """Pays fee, broker and seller one after the other. Returns the seller's hash, raises if anything failed."""
     web3 = Web3(Web3.HTTPProvider(BSC_RPC_URL))
-    if isinstance(recipients, str):
-        recipients = [recipients]
-        amounts = [amounts]
+    first = []
+    if Decimal(tradeDetails['fee']) > 0:
+        first.append((private_key_to_bsc_address(fee_wallet_key), tradeDetails['fee']))
+    if Decimal(tradeDetails['broker_fee']) > 0:
+        first.append((tradeDetails['brokerAddress'], tradeDetails['broker_fee']))
 
-    gas_limit = 21_000  
-
-    for i, recipient in enumerate(recipients):
-        if empty_wallet and i == len(recipients) - 1:
-            balance_wei = web3.eth.get_balance(sender)
-            gas_price_wei = web3.eth.gas_price
-            max_gas_price_wei = web3.to_wei(max_gas_price_gwei, 'gwei')
-            gas_price = min(gas_price_wei, max_gas_price_wei)
-
-            # Ensure enough balance for gas
-            amount_wei = balance_wei - (gas_limit * gas_price)
-            if amount_wei <= 0:
-                log_message(f"❌ Not enough balance to empty wallet to {recipient}", log_file)
-                return
-        else:
-            amount_wei = web3.to_wei(amounts[i], 'ether')
-
-        for attempt in range(retries):
-            try:
-                gas_price_wei = web3.eth.gas_price
-                max_gas_price_wei = web3.to_wei(max_gas_price_gwei, 'gwei')
-                gas_price = min(gas_price_wei, max_gas_price_wei)
-
-                tx = {
-                    'to': recipient,
-                    'value': amount_wei,
-                    'gas': gas_limit,
-                    'gasPrice': gas_price,
-                    'nonce': web3.eth.get_transaction_count(sender),
-                    'chainId': 56  
-                }
-
-                signed_tx = web3.eth.account.sign_transaction(tx, sender_pk)
-                tx_hash = web3.eth.send_raw_transaction(signed_tx.raw_transaction)
-
-                log_message(f"✅ Sent {web3.from_wei(amount_wei, 'ether')} BNB to {recipient}! TX: {web3.to_hex(tx_hash)}", log_file)
-                time.sleep(5)  # Short delay
-                break  
-
-            except Exception as e:
-                log_message(f"⚠️ Attempt {attempt + 1}/{retries} failed: {str(e)}", log_file)
-                if attempt < retries - 1:
-                    log_message(f"🔄 Retrying in {delay} seconds...", log_file)
-                    time.sleep(delay)
-                else:
-                    log_message(f"❌ Failed to send BNB to {recipient}, exiting function.", log_file)
-                    return  
-
-
-
-def send_bnb_transaction(tradeId: str, bot_state: GlobalState):
-    tradeDetails = bot_state.get_var(tradeId)
-    walletDetails = bot_state.get_wallet_info(tradeId=tradeId)
-
-    log_file = tradeDetails['ourAddress']
-    
-    ourfee = 0
-    brokerfee = 0
-    amount_to_send = 0
-    secret_key = walletDetails['secretKey']
-    recipient_address = tradeDetails['sellerAddress']
-    
-    amount = tradeDetails["tradeAmount"] # Total amount in BNB, including the transaction fee
-    ourfee = Decimal(tradeDetails['fee'])
-    brokerfee = Decimal(tradeDetails['broker_fee'])
-    brokerAddress = tradeDetails['brokerAddress']
-    recepients = []
-    amounts = []
-    if ourfee>0:
-        recepients.append(private_key_to_bsc_address(os.getenv('BSC_FEE_PAYER_SECRET')))
-        amounts.append(ourfee)
-    if brokerfee>0:
-        recepients.append(brokerAddress)
-        amounts.append(brokerfee)
-    recepients.append(recipient_address)
-    amounts.append(amount-ourfee-brokerfee)
-    log_message(f"Initiating transaction for Trade ID: {tradeId}", log_file)
-    send_bnb(private_key_to_bsc_address(secret_key), secret_key, recepients, amounts, log_file)
-
-
-
+    for step, (recipient, amount) in enumerate(first):
+        amount_wei = web3.to_wei(Decimal(amount), 'ether')
+        send_step(web3, private_key, step, lambda: bnb_transfer(web3, recipient, amount_wei), record, steps, address)
+    # Seller gets the rest, minus gas
+    return send_step(web3, private_key, len(first), lambda: empty_wallet(web3, address, recipient_address), record, steps, address)

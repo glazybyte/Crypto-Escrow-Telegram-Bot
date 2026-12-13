@@ -5,7 +5,7 @@ Try the bot at: [Here](https://t.me/Escrow_shield_bot)
 
 ![License](https://img.shields.io/badge/license-MIT-blue) 
 
-![Python](https://img.shields.io/badge/Python-v3.9.8-blue)
+![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 
 ## Features
 
@@ -35,7 +35,7 @@ Try the bot at: [Here](https://t.me/Escrow_shield_bot)
 I’m open to discussions on which networks to add and how to make this bot better and easier to use.
 
 ## Installation
-Needs [Python version 3.9.8](https://www.python.org/downloads/release/python-398/) to be installed
+Needs [Python](https://www.python.org/downloads/) 3.10 or newer (last run on 3.14)
 
 1. Clone the repository:
    ```bash
@@ -47,6 +47,8 @@ Needs [Python version 3.9.8](https://www.python.org/downloads/release/python-398
    ```
 3. Install dependencies:
    ```bash
+   pip install --upgrade pip setuptools wheel
+   pip install --only-binary :all: greenlet
    pip install -r requirements.txt
    ```
 
@@ -61,7 +63,7 @@ Needs [Python version 3.9.8](https://www.python.org/downloads/release/python-398
    
    - Get Blockcypher API key from [here](https://accounts.blockcypher.com/)
    
-   **Note:** PRIVATE_KEY, SOLANA_FEE_PAYER_SECRET and BSC_FEE_PAYER_SECRET will be generated upon the first run. Be sure to save these values securely.
+   **Note:** PRIVATE_KEY, SOLANA_FEE_PAYER_SECRET and BSC_FEE_PAYER_SECRET will be generated upon the first run. They are only stored in `.env` and not shown, so back up that file securely. Without PRIVATE_KEY no escrow wallet can be opened.
 
    ```python
    BOT_TOKEN = '73777777:jFc4Tvs0bM' # Get this from Bot Father
@@ -95,6 +97,19 @@ Needs [Python version 3.9.8](https://www.python.org/downloads/release/python-398
    ```bash
    python escrowBot.py
    ```
+
+## Owner commands
+
+Only the `bot_owner` in `admin.config` can use these. Send `/start` to the bot from that account once, or it can't send you alerts. `/release`, `/refund` and `/closetrade` show what will happen first and only run when you repeat them with `confirm` at the end.
+
+| Command | What it does |
+|---|---|
+| `/tradeinfo <id>` | Trade details, what the escrow wallet holds, and the payout state. Moderators can use it too |
+| `/release <id>` | Pays the seller. Also retries a failed payout |
+| `/refund <id> <address>` | Sends everything in the escrow wallet to that address, without escrow fee |
+| `/closetrade <id>` | Closes a trade and frees both people. Moves no money |
+| `/stuck` | Lists what the bot alerted you about and is still unsolved: failed payouts, paid trades that don't move for 3 days, shop order issues, money in closed trades |
+
 ## Donation Section?! Damnn
 
 Feel free to support development:

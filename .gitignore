@@ -1,6 +1,55 @@
+# Secrets. example.env has no real values and belongs in git
 .env
-test/
+.env.*
+*.env
+!example.env
+*.pem
+*.key
+
+# Logs and database dumps. Logs hold encrypted wallet keys, older ones also the bot token
+log/
 logs/
+*.log
+*.sql
+!db.sql
+*.sqlite
+*.sqlite3
+*.db
+
+# Backups
+backup-*.zip
+*.bak
+*.old
+
+# Old experiments and private notes
+test/
+__test*
 LOCAL_TODO
+/TODO
+/BUG_PLAN.md
+
+# Only useful on this PC, the bot doesn't need them
+/decode_hex.py
+/manual_decrypter.py
+/sample-agreement.pdf
+/sample-guide.pdf
+/tmux-cheatsheet.pdf
+
+# Python
 __pycache__/
-__test
+*.py[cod]
+venv/
+.venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editors, tools and systems
+.vscode/
+.idea/
+*.swp
+.claude/settings.local.json
+.DS_Store
+Thumbs.db
+desktop.ini

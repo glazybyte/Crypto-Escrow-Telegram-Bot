@@ -1,4 +1,5 @@
 import time
+from getpass import getpass
 from tronpy import Tron
 from tronpy.keys import PrivateKey
 
@@ -54,7 +55,8 @@ def send_token_tx(private_key_hex, recipient_address, token_amount, token_contra
 
 # Example usage:
 if __name__ == "__main__":
-    PRIVATE_KEY = "8e0213d1d47580e940dd6317cd2a7d050eefd33a2a00a517618a0616b5fa08f3"
+    # Typed in on purpose, never write a key into this file
+    PRIVATE_KEY = getpass("Private key in hex (stays invisible while typing): ").strip()
     RECIPIENT = "RECIPIENT_ADDRESS_HERE"
     TOKEN_CONTRACT = "TXy6wdiMaqJBt8TDYgvr8H4SM6csonPVXL"
     TOKEN_AMOUNT = 100

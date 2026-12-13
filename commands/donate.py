@@ -4,7 +4,7 @@ import re
 
 from imports.utils import escape_markdown_v2
 
-def execute(update: Update, context: CallbackContext, bot_state) -> None:
+async def execute(update: Update, context: CallbackContext, bot_state) -> None:
     addresses = {
         "SOLANA": bot_state.config.get("solana_donor_address", ""),
         "BSC": bot_state.config.get("bsc_donor_address", ""),
@@ -15,7 +15,7 @@ def execute(update: Update, context: CallbackContext, bot_state) -> None:
     valid_addresses = {k: v for k, v in addresses.items() if v}
     
     if valid_addresses:
-        message = "OHH? What a generous person we have here\!\n\n"
+        message = "OHH? What a generous person we have here!\n\n"
         message += "\n".join(
             f"{escape_markdown_v2(k)}: `{escape_markdown_v2(v)}`" for k, v in valid_addresses.items()
             #f"{escape_markdown_v2(k)}: [Copy Address](https://example.com/{escape_markdown_v2(v)})" for k, v in valid_addresses.items()
@@ -26,7 +26,7 @@ def execute(update: Update, context: CallbackContext, bot_state) -> None:
     else:
         message = "No donor addresses are currently available."
     print(message)
-    update.message.reply_text(message, parse_mode="MarkdownV2")
+    await update.message.reply_text(message, parse_mode="MarkdownV2")
 
 description = "Donate for good work"
 aliases = ['/donate', '/sex']

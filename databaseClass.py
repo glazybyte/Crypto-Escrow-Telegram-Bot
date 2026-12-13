@@ -57,9 +57,11 @@ class MySQLDatabase:
 
     def retrieve_data_wallets(self, key):
         wallet = copy.deepcopy(self._retrieve_data("wallets", key))
+        if not wallet:
+            raise KeyError(f"No wallet saved for {key}")
         wallet['memonic'] = decrypt_text(wallet['memonic'])
         wallet['secretKey'] = decrypt_text(wallet['secretKey'])
-        return self._retrieve_data("wallets", key)
+        return wallet
 
     def send_data_wallet_checker_queue(self, key, value):
         self._send_data("wallet_checker_queue", key, value)
@@ -121,8 +123,29 @@ class MySQLDatabase:
         data = value
         self._send_data_with_merge("txns", id, data, item_id=item_id, buyer=buyer)
 
+    def find_trades(self, status):
+        query = "SELECT `key` FROM trade WHERE JSON_UNQUOTE(JSON_EXTRACT(`value`, '$.status')) = :status"
+        return [row[0] for row in self._execute_with_retries(query, {"status": status}).fetchall()]
+
+    def find_paid_orders(self):
+        """Shop orders that are paid but not finished."""
+        rows = self._execute_with_retries("SELECT `id`, `data` FROM txns").fetchall()
+        return [row[0] for row in rows if json.loads(row[1]).get('status') in ('open[paid]', 'close[delivered]')]
+
+    def find_unfinished_payouts(self):
+        query = """
+            SELECT `key` FROM trade WHERE JSON_UNQUOTE(JSON_EXTRACT(`value`, '$.status')) LIKE :status
+                OR COALESCE(JSON_UNQUOTE(JSON_EXTRACT(`value`, '$.needs_owner')), '') <> ''
+            UNION ALL
+            SELECT `id` FROM txns WHERE JSON_UNQUOTE(JSON_EXTRACT(`data`, '$.status')) LIKE :status
+                OR COALESCE(JSON_UNQUOTE(JSON_EXTRACT(`data`, '$.needs_owner')), '') <> ''
+        """
+        return [row[0] for row in self._execute_with_retries(query, {"status": "release[%"}).fetchall()]
+
     def retrieve_data_items(self, id):
         item = copy.deepcopy(self._retrieve_data_with_merge("items", id))
+        if not item:
+            return {}
         decrypted_stock_list = []
         for product_key in item['stockList']:
             decrypted_stock_list.append(decrypt_text(product_key))
@@ -147,8 +170,28 @@ class MySQLDatabase:
 
     def retrieve_data_intervals_timeouts(self, id):
         return self._retrieve_data("intervals_timeouts", id)
+    def repair_locked_stock(self):
+        """/buy used to crash after reserving a unit, which kept it reserved forever. Closes those orders
+        and sets every item's lockedStock to the orders that are really open. Returns the IDs it repaired."""
+        repaired, reserved = [], {}
+        for id, data, item_id, buyer in self._execute_with_retries("SELECT `id`, `data`, `item_id`, `buyer` FROM txns").fetchall():
+            data = json.loads(data)
+            if data['status'] == 'open' and not data.get('message_id'):
+                data['status'] = 'close[invoice_failed]'
+                self._send_data_with_merge("txns", id, data, item_id=item_id, buyer=buyer)
+                repaired.append(id)
+            elif data['status'].startswith('open'):
+                reserved[item_id] = reserved.get(item_id, 0) + 1
+        for id, data, seller, tags in self._execute_with_retries("SELECT `id`, `data`, `seller`, `tags` FROM items").fetchall():
+            data = json.loads(data)
+            if data['lockedStock'] != reserved.get(id, 0):
+                data['lockedStock'] = reserved.get(id, 0)
+                self._send_data_with_merge("items", id, data, seller=seller, tags=tags)
+                repaired.append(id)
+        return repaired
+
     def delete_item(self, id):
-        self._delete_row("items", id)
+        self._delete_row("items", id, col='id')
 
     def delete_interval_timeout(self, id):
         self._delete_row("intervals_timeouts", id)

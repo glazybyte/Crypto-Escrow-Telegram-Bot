@@ -1,21 +1,34 @@
 import os, hashlib, base64, re, json, requests, collections, base58, math
 from decimal import Decimal, InvalidOperation
-from concurrent.futures import ThreadPoolExecutor
 from telegram.ext import CallbackContext
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
+from telegram.helpers import escape_markdown
 from solathon import PublicKey
 from base58 import b58decode
 from binascii import Error as BinasciiError
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.backends import default_backend
-from Crypto.Cipher import AES
+from cryptography.exceptions import InvalidTag
 from datetime import datetime
+from urllib.parse import quote
 from eth_account import Account
 from web3 import Web3
 def get_current_datetime():
     return datetime.now().strftime("[%d%b%y::%H:%M:%S]")
 
+SECRETS = ('BOT_TOKEN', 'PRIVATE_KEY', 'BLOCK_CYPHER_API_TOKEN', 'PASSWORD', 'SOLANA_FEE_PAYER_SECRET', 'BSC_FEE_PAYER_SECRET')
+
+def hide_secrets(text):
+    """Errors can contain request URLs or settings, and with them our tokens and keys."""
+    text = str(text)
+    for name in SECRETS:
+        value = os.getenv(name) or ''
+        if len(value) >= 6: # shorter ones would also hide harmless text
+            for form in (value, quote(value, safe='')):
+                text = text.replace(form, f'<{name}>')
+    return text
+
 def log_message(message, log_file="error_log", mainThread=False):
+    message = hide_secrets(message)
     log_dir = 'log'
     if not os.path.exists(log_dir):
         os.makedirs(log_dir)
@@ -56,7 +69,7 @@ def is_number(input_string):
         try:
             # If not an integer, try converting to a Decimal for precision
             number = Decimal(input_string)
-            return number
+            return number if number.is_finite() else False # NaN and Infinity
         except InvalidOperation:
             # If conversion to Decimal fails, it's not a number
             return False
@@ -131,23 +144,37 @@ def validate_bsc_address(address: str) -> bool:
     
     return True
 
-def multi_task(task_list):
-    with ThreadPoolExecutor() as executor:
-        futures = []
-        for task in task_list:
-            fxn = task.pop(0)  
-            if type(task[0]).__name__ == 'dict':
-                future = executor.submit(fxn, **task[0])
-            else:
-                future = executor.submit(fxn, *task)
-            futures.append(future)
+def can_pay_to(address, currency):
+    """Only addresses our senders can really pay to."""
+    if currency == 'LTC':
+        from imports.ltctransactionsender import address_to_segwit_scriptpubkey # here to avoid a circular import
+        try:
+            address_to_segwit_scriptpubkey(address) # what the payout uses, it also catches typos
+            return address.startswith('ltc1q')
+        except Exception:
+            return False
+    if currency == 'DOGE':
+        return address.startswith(('D', 'A', '9')) and is_address_valid(address, 'DOGE')
+    return is_address_valid(address, 'BSC' if 'BSC' in currency else 'SOL')
 
-        result = []
-        for future in futures:
-            response = future.result()
-            result.append(response)
-    return result
-        
+DECIMALS = {'LTC': 8, 'DOGE': 8, 'SOL (Solana)': 9, 'USDT (Solana)': 6, 'BNB (BSC Bep-20)': 18, 'USDT (BSC Bep-20)': 18}
+
+def fits_currency(amount, currency):
+    """False if nobody could send exactly this amount, it would always look like too little."""
+    return round(Decimal(amount), DECIMALS[currency]) == Decimal(amount)
+
+def md(text):
+    """Names can contain _ or *, which would make Telegram reject a Markdown message."""
+    return escape_markdown(str(text), version=1)
+
+async def send(bot, chat_id, text, **kwargs):
+    """Sends a message and returns it, or None if the person can't be reached."""
+    try:
+        return await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+    except TelegramError as e:
+        log_message(f"Couldn't message {chat_id}: {e}", "error_log", True)
+        return None
+
 def private_key_gen():
 
     key = os.urandom(32)  # Generate a 256-bit key securely
@@ -163,33 +190,29 @@ def get_private_key():
     return key_bytes
 
 def encrypt_text(plain_text):
-
-    key = get_private_key()
-    if len(key) != 32:
-        raise ValueError("Error in private key")
-    
+    """AES-GCM: "v2:" + base64(iv + tag + ciphertext)"""
     iv = os.urandom(16)
-    cipher = Cipher(algorithms.AES(key), modes.GCM(iv), backend=default_backend())
-    encryptor = cipher.encryptor()
+    encryptor = Cipher(algorithms.AES(get_private_key()), modes.GCM(iv)).encryptor()
     ciphertext = encryptor.update(plain_text.encode('utf-8')) + encryptor.finalize()
-    encrypted_data = base64.b64encode(iv + ciphertext).decode('utf-8')
-    
-    return encrypted_data
+    return 'v2:' + base64.b64encode(iv + encryptor.tag + ciphertext).decode('utf-8')
 
 def decrypt_text(encrypted_data):
-
-    key = get_private_key()
-    encrypted_data_bytes = base64.b64decode(encrypted_data)
-    iv = encrypted_data_bytes[:16]  # First 16 
-    ciphertext = encrypted_data_bytes[16:]  
-    cipher = AES.new(key, AES.MODE_GCM, nonce=iv)
-    decrypted_padded_text = cipher.decrypt(ciphertext)
+    """Raises ValueError if the data was changed or PRIVATE_KEY is a different one."""
+    wrong = "Encrypted data was changed, or PRIVATE_KEY is not the one it was encrypted with"
+    if encrypted_data.startswith('v2:'):
+        data = base64.b64decode(encrypted_data[3:])
+        decryptor = Cipher(algorithms.AES(get_private_key()), modes.GCM(data[:16], data[16:32])).decryptor()
+        try:
+            return (decryptor.update(data[32:]) + decryptor.finalize()).decode('utf-8')
+        except InvalidTag:
+            raise ValueError(wrong) from None
+    # Saved by an older version, which did not store the tag. A wrong key is still noticed, small changes are not
+    data = base64.b64decode(encrypted_data)
+    decryptor = Cipher(algorithms.AES(get_private_key()), modes.GCM(data[:16])).decryptor()
     try:
-        decrypted_text = decrypted_padded_text.decode('utf-8')
+        return decryptor.update(data[16:]).decode('utf-8')
     except UnicodeDecodeError:
-        decrypted_text = decrypted_padded_text
-
-    return decrypted_text
+        raise ValueError(wrong) from None
 
 # def gen_escrow_text(escrow, hide_id=False):
     
@@ -202,6 +225,12 @@ def decrypt_text(encrypted_data):
 #     escrow_text += f"Status: {escrow['status']}\n"
 #     return escrow_text
 
+USDT_BSC_EXTRA = Decimal('0.1') # on top of the percentage, pays for the gas
+
+def fee_rate(config, currency):
+    """Our fee from admin.config as a fraction, 0.02 for 2%."""
+    return Decimal(str(config['usdt_fee_percentage' if currency.startswith('USDT') else 'fee_percentage'])) / 100
+
 def calc_fee(amount, fee_rate, symbol, ourfee=False):
     try:
         amount = Decimal(amount)
@@ -209,10 +238,10 @@ def calc_fee(amount, fee_rate, symbol, ourfee=False):
         fee = Decimal(amount * fee_rate)
         if ourfee:
             if symbol == "USDT (BSC Bep-20)":
-                fee += Decimal('0.1')
+                fee += USDT_BSC_EXTRA
             elif symbol == "USDT (TRC20)":
                 fee += get_energy_fee_in_usdt()
-        if symbol in ["SOL (Solana)", "LTC", "BNB"]:
+        if symbol in ["SOL (Solana)", "LTC", "BNB (BSC Bep-20)"]:
             fee = fee.quantize(Decimal('0.0000001'))
          
         else:

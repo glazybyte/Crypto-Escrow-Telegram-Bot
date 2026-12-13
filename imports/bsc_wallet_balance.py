@@ -32,7 +32,7 @@ def get_finalized_bsc_balance(wallet_address, token=None, confirmations=12):
         token = web3.to_checksum_address(token)
         contract = web3.eth.contract(address=token, abi=ERC20_ABI)
         balance = contract.functions.balanceOf(wallet_address).call({'block_identifier': safe_block}) 
-        return [{"publicKey": wallet_address, "amount": Decimal(balance / (10 ** 18))}, f"https://bscscan.com/address/{wallet_address}"]
+        return [{"publicKey": wallet_address, "amount": Decimal(balance) / Decimal(10 ** 18)}, f"https://bscscan.com/address/{wallet_address}"]
 
 
 # Test

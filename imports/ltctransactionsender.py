@@ -1,11 +1,11 @@
-import os, ecdsa, json
+import ecdsa, json
 import hashlib
 import base58
-import traceback
 from blockcypher import create_unsigned_tx, make_tx_signatures, broadcast_signed_transaction, pushtx
 from blockcypher.api import get_address_full
 from ecdsa import SECP256k1, SigningKey
 from decimal import Decimal, ROUND_DOWN
+from imports.payouts import PayoutError
 from imports.utils import log_message
 import requests, struct, hashlib, bech32
 
@@ -23,20 +23,14 @@ import requests, struct, hashlib, bech32
 def get_unspent(address, token):
     url = (f"https://api.blockcypher.com/v1/ltc/main/addrs/{address}"
            f"?unspentOnly=true&includeScript=true&token={token}")
-    response = requests.get(url)
-    data = response.json()
-    return data.get("txrefs", [])
+    response = requests.get(url, timeout=15)
+    response.raise_for_status()
+    return [utxo for utxo in response.json().get("txrefs") or [] if not utxo.get("spent") and utxo["tx_output_n"] >= 0]
 
 def privkey_to_pubkey(hex_key):
     priv_key = SigningKey.from_string(bytes.fromhex(hex_key), curve=SECP256k1)
     pub_key = priv_key.get_verifying_key().to_string('compressed').hex()
     return pub_key
-
-def get_blockhash(height, token):
-    url = f"https://api.blockcypher.com/v1/ltc/main/blocks/{height}?token={token}"
-    response = requests.get(url)
-    data = response.json()
-    return data.get("hash", None)
 
 def var_int(n):
     if n < 0xfd:
@@ -161,107 +155,78 @@ def assemble_segwit_tx(raw_tx, witness_list):
     return final_tx
 
 
-def send_ltc_transaction(ltc_address, ltc_private_key_hex, recipient_address, amount_to_send, api_token, escrow_fee_wallet_address, tradeDetails):
+def send_ltc_transaction(ltc_address, ltc_private_key_hex, recipient_address, tradeDetails, api_token, escrow_fee_wallet_address, record):
+    """One transaction that pays fee, broker and seller. Returns its hash once the network accepted it, raises otherwise."""
     log_file = ltc_address
-    try:
-        network_fee = Decimal(0.00002)
-        ltc_public_key_hex = privkey_to_pubkey(ltc_private_key_hex)
+    network_fee = Decimal(0.00002)
+    ltc_public_key_hex = privkey_to_pubkey(ltc_private_key_hex)
 
-       
-        amount_to_send = Decimal(amount_to_send) * Decimal('1e8')  # In LTC
-        escrow_fee_satoshi = 0
-        broker_fee_satoshi = 0
-        amount_to_send_satoshis = int(amount_to_send.quantize(Decimal('1'), rounding=ROUND_DOWN))  # Convert to satoshis
 
-        fee = 0
+    amount_to_send = Decimal(tradeDetails['tradeAmount']) * Decimal('1e8')  # In LTC
+    escrow_fee_satoshi = 0
+    broker_fee_satoshi = 0
+    amount_to_send_satoshis = int(amount_to_send.quantize(Decimal('1'), rounding=ROUND_DOWN))  # Convert to satoshis
+
+    fee = 0
+    fee += network_fee
+
+    if Decimal(tradeDetails["fee"])>0:
+        escrow_fee_satoshi = Decimal(tradeDetails["fee"]) * Decimal('1e8')
+        escrow_fee_satoshi = int(Decimal(escrow_fee_satoshi).quantize(Decimal('1'), rounding=ROUND_DOWN))
         fee += network_fee
-        
-        if Decimal(tradeDetails["fee"])>0:
-            escrow_fee_satoshi = Decimal(tradeDetails["fee"]) * Decimal('1e8')
-            escrow_fee_satoshi = int(Decimal(escrow_fee_satoshi).quantize(Decimal('1'), rounding=ROUND_DOWN))
-            fee += network_fee
-        
-        if tradeDetails["brokerTrade"]:
-            broker_fee_satoshi = Decimal(tradeDetails["broker_fee"]) * Decimal('1e8')
-            broker_fee_satoshi = int(Decimal(broker_fee_satoshi).quantize(Decimal('1'), rounding=ROUND_DOWN))
-            fee += network_fee
 
-        # fee = network_fee #fee too high
-        fee_satoshis = int(fee * Decimal('1e8'))  # Convert to satoshis
-        amount_to_send_satoshis = amount_to_send_satoshis - fee_satoshis - escrow_fee_satoshi - broker_fee_satoshi
+    if tradeDetails["brokerTrade"]:
+        broker_fee_satoshi = Decimal(tradeDetails["broker_fee"]) * Decimal('1e8')
+        broker_fee_satoshi = int(Decimal(broker_fee_satoshi).quantize(Decimal('1'), rounding=ROUND_DOWN))
+        fee += network_fee
 
-        log_message(f"Sending {str(amount_to_send_satoshis)} Satoshi with fee of {str(fee_satoshis)}", log_file)
-        utxos = get_unspent(ltc_address, api_token)
-        if not utxos:
-            print("No unspent outputs found for address:", ltc_address)
-            return
-        print("UTXOs:", json.dumps(utxos, indent=2))
-        
-        
-        utxo = utxos[0]
-        value = utxo["value"]
-        input_tx = {
-            "txid": utxo["tx_hash"],
-            "vout": utxo["tx_output_n"],
-            "scriptPubKey": utxo["script"],  # Expecting native segwit format.
-            "value": value,
-            "sequence": 0xffffffff
-        }
-        log_message(f"UTXO value: {value}", log_file)
+    utxos = get_unspent(ltc_address, api_token)
+    if not utxos:
+        raise PayoutError("No confirmed deposit found in the escrow wallet")
+    fee += Decimal('0.00001') * (len(utxos) - 1) # every further deposit makes the transaction bigger
 
-        if value < amount_to_send_satoshis + fee_satoshis + escrow_fee_satoshi + broker_fee_satoshi:
-            raise Exception('Insufficient funds')
-        change_amount_satoshis = value - (amount_to_send_satoshis + fee_satoshis + escrow_fee_satoshi + broker_fee_satoshi)
-        print(change_amount_satoshis)
-        inputs = [{'address': ltc_address}]
-        outputs = []
-        
-        
-        block_height = 2000000
-        block_hash = get_blockhash(block_height, api_token)
-        print(f"Block hash at height {block_height}: {block_hash}")
-        
-        outputs = []
-        if Decimal(tradeDetails['fee'])>0:
-            outputs.append({'scriptPubKey': address_to_segwit_scriptpubkey(escrow_fee_wallet_address), 'value': escrow_fee_satoshi})
-        if Decimal(tradeDetails["broker_fee"])>0 and tradeDetails["brokerTrade"]:
-            outputs.append({'scriptPubKey': address_to_segwit_scriptpubkey(tradeDetails['brokerAddress']), 'value': broker_fee_satoshi})
-        if change_amount_satoshis > 0:
-            amount_to_send_satoshis += change_amount_satoshis
-        outputs.append({'scriptPubKey': address_to_segwit_scriptpubkey(recipient_address), 'value': amount_to_send_satoshis})
+    # fee = network_fee #fee too high
+    fee_satoshis = int(fee * Decimal('1e8'))  # Convert to satoshis
+    amount_to_send_satoshis = amount_to_send_satoshis - fee_satoshis - escrow_fee_satoshi - broker_fee_satoshi
 
-        raw_tx = create_raw_segwit_transaction([input_tx], outputs, version=1, locktime=0)
-        print("Raw TX (no witness) Hex:", raw_tx.hex())
+    log_message(f"Sending {str(amount_to_send_satoshis)} Satoshi with fee of {str(fee_satoshis)}", log_file)
+    # All deposits are spent together, a payment may have come in parts
+    inputs = [{
+        "txid": utxo["tx_hash"],
+        "vout": utxo["tx_output_n"],
+        "scriptPubKey": utxo["script"],  # Expecting native segwit format.
+        "value": utxo["value"],
+        "sequence": 0xffffffff
+    } for utxo in utxos]
+    value = sum(utxo["value"] for utxo in utxos)
+    log_message(f"{len(utxos)} UTXOs, value: {value}", log_file)
 
-        signature, pubkey = sign_segwit_input(raw_tx, 0, [input_tx], outputs, ltc_private_key_hex, sighash=1)
-        print("Signature (DER + SIGHASH):", signature.hex())
-        print("Compressed Pubkey:", pubkey.hex())
+    if value < amount_to_send_satoshis + fee_satoshis + escrow_fee_satoshi + broker_fee_satoshi:
+        raise PayoutError("The confirmed deposits don't cover this payout")
+    if amount_to_send_satoshis <= 0:
+        raise PayoutError("Nothing is left to send after the fees")
+    change_amount_satoshis = value - (amount_to_send_satoshis + fee_satoshis + escrow_fee_satoshi + broker_fee_satoshi)
+    print(change_amount_satoshis)
+    outputs = []
+    if Decimal(tradeDetails['fee'])>0:
+        outputs.append({'scriptPubKey': address_to_segwit_scriptpubkey(escrow_fee_wallet_address), 'value': escrow_fee_satoshi})
+    if Decimal(tradeDetails["broker_fee"])>0 and tradeDetails["brokerTrade"]:
+        outputs.append({'scriptPubKey': address_to_segwit_scriptpubkey(tradeDetails['brokerAddress']), 'value': broker_fee_satoshi})
+    if change_amount_satoshis > 0:
+        amount_to_send_satoshis += change_amount_satoshis
+    outputs.append({'scriptPubKey': address_to_segwit_scriptpubkey(recipient_address), 'value': amount_to_send_satoshis})
 
-        witness_list = [[signature, pubkey]]
+    raw_tx = create_raw_segwit_transaction(inputs, outputs, version=1, locktime=0)
+    print("Raw TX (no witness) Hex:", raw_tx.hex())
 
-        final_tx = assemble_segwit_tx(raw_tx, witness_list)
-        print("Final SegWit TX Hex:", final_tx.hex())
-        print(pushtx(final_tx.hex(), coin_symbol='ltc', api_key=api_token))
-        
-    except Exception as e:
-        error_message = f"An error occurred: {str(e)}\n{traceback.format_exc()}"
-        log_message(error_message, log_file)
-        raise
+    witness_list = [list(sign_segwit_input(raw_tx, i, inputs, outputs, ltc_private_key_hex, sighash=1)) for i in range(len(inputs))]
 
-
-
-def send_transaction(bot_state, action_id):
-    tradeDetails = {}
-    if action_id.startswith('TRADE'):
-        tradeDetails = bot_state.get_var(action_id)
-    elif action_id.startswith('TXID'):
-        tradeDetails = bot_state.get_tx_var(action_id)
-    walletDetails = bot_state.get_wallet_info(action_id)
-    ltc_address = walletDetails["publicKey"]
-    ltc_private_key_hex = walletDetails["secretKey"]
-    recipient_address = tradeDetails['sellerAddress']
-    amount_to_send = tradeDetails["tradeAmount"]
-    escrow_fee_wallet_address = bot_state.config['ltc_fee_wallet']
-    send_ltc_transaction(ltc_address, ltc_private_key_hex, recipient_address, amount_to_send, os.getenv('BLOCK_CYPHER_API_TOKEN'), escrow_fee_wallet_address, tradeDetails)
-
-
+    final_tx = assemble_segwit_tx(raw_tx, witness_list)
+    print("Final SegWit TX Hex:", final_tx.hex())
+    response = pushtx(final_tx.hex(), coin_symbol='ltc', api_key=api_token)
+    log_message(f"Transaction Push Response: {response}", log_file)
+    tx_hash = (response.get('tx') or {}).get('hash')
+    if response.get('error') or response.get('errors') or not tx_hash:
+        raise PayoutError(f"The network refused the transaction: {response.get('error') or response.get('errors')}")
+    record(0, tx_hash)
+    return tx_hash

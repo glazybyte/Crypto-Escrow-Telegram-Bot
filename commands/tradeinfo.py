@@ -1,79 +1,84 @@
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ParseMode
+import asyncio
+from decimal import Decimal
+from html import escape
+
+from telegram import Update
+from telegram.constants import ParseMode
 from telegram.ext import CallbackContext
 
 from globalState import GlobalState
-from imports.utils import escape_markdown_v2
+from imports import payouts
+from imports.utils import log_message
+from imports.wallet_utils import escrow_balance
 from datetime import datetime
-def execute(update: Update, context: CallbackContext,bot_state: GlobalState) -> None:
+
+def percent(value):
+    return f"{(Decimal(value or 0) * 100).normalize():f}%"
+
+async def trade_text(bot_state, action_id, details):
+    def e(value):
+        return escape(str(value))
+    currency = e(details['currency'])
+    lines = [
+        f"<b>{'Trade' if payouts.is_trade_id(action_id) else 'Shop order'}</b> <code>{e(action_id)}</code>",
+        "━━━━⍟𝗘𝘀𝗰𝗿𝗼𝘄 𝗦𝗵𝗶𝗲𝗹𝗱⍟━━━━",
+        f"<b>Started:</b> {datetime.fromtimestamp(details['timestamp']).strftime('%Y-%m-%d %H:%M:%S')}",
+        f"<b>Status:</b> {e(details['status'])}",
+        f"<b>Buyer:</b> {e(details['buyer_username'])} (<code>{e(details['buyer'])}</code>)",
+        f"<b>Seller:</b> {e(details['seller_username'])} (<code>{e(payouts.seller_of(bot_state, details))}</code>)",
+    ]
+    if details.get('sellerAddress'):
+        lines.append(f"<b>Seller address:</b> <code>{e(details['sellerAddress'])}</code>")
+    if details.get('brokerTrade'):
+        lines.append(f"<b>Broker:</b> {e(details['broker_username'])} (<code>{e(details['broker'])}</code>)")
+        if details.get('brokerAddress'):
+            lines.append(f"<b>Broker address:</b> <code>{e(details['brokerAddress'])}</code>")
+    if details.get('item_id'):
+        lines.append(f"<b>Item ID:</b> <code>{e(details['item_id'])}</code> x{e(details['itemAmount'])}")
+    lines.append(f"\n<b>Amount:</b> {e(details['tradeAmount'])} {currency}")
+    lines.append(f"<b>Escrow fee:</b> {e(details['fee'])} ({percent(details['fee_percentage'])})")
+    if details.get('brokerTrade'):
+        lines.append(f"<b>Broker fee:</b> {e(details['broker_fee'])} ({percent(details['broker_fee_percentage'])})")
+    if details.get('ourAddress'):
+        lines.append(f"<b>Escrow wallet:</b> <code>{e(details['ourAddress'])}</code>")
+        try:
+            balance = await asyncio.to_thread(escrow_balance, details['ourAddress'], details['currency'])
+            lines.append(f"<b>Holds now:</b> {balance.normalize():f} {currency}")
+        except Exception as error:
+            log_message(f"Balance check failed for {details['ourAddress']}: {error}", "error_log", True)
+            lines.append("<b>Holds now:</b> could not be checked")
+    if details.get('needs_owner'):
+        lines.append(f"\n<b>Needs you:</b> {e(details['needs_owner'])}")
+    payout = details.get('payout')
+    if payout:
+        lines.append(f"\n<b>Payout:</b> {e(payout['kind'])} to <code>{e(payout['to'])}</code>, {e(payout['state'])}")
+        if payout['error']:
+            lines.append(f"<b>Problem:</b> {e(payout['error'])}")
+        if payouts.last_hash(payout):
+            lines.append(e(payouts.tx_link(details['currency'], payouts.last_hash(payout))))
+    if payouts.is_trade_id(action_id):
+        done = sum(details.get(f"step{step}") == "done" for step in range(1, 11))
+        lines.append(f"\n<b>Steps:</b> {done}/10")
+        lines.append(f"<b>Agreement:</b>\n{e(details['tradeDetails'])}")
+    return "\n".join(lines)
+
+async def execute(update: Update, context: CallbackContext,bot_state: GlobalState) -> None:
     if str(update.message.from_user.id) not in [bot_state.config['bot_owner']] + bot_state.config['bot_moderators']:
         return  # Not authorized
     if not context.args:
-        update.message.reply_text("Please provide an trade ID.\n /ti <trade_id>")
+        await update.message.reply_text("Please provide an trade ID.\n /ti <trade_id>")
         return
     selection = context.args[0]
-    if selection.startswith("TRADE"):
-        tradeDetails = bot_state.get_var(selection)
-        if not tradeDetails:
-            update.message.reply_text("Trade not found")
+    if selection.startswith(("TRADE", "TXID")):
+        details = payouts.load(bot_state, selection)
+        if not details:
+            await update.message.reply_text("Trade not found")
             return
-        steps_done = [step for step in range(1, 11) if tradeDetails.get(f"step{step}") == "done"]
-        total_steps = 10
-        step_status = "ALL STEP CHECKS: DONE" if len(steps_done) == total_steps else f"{len(steps_done)}/{total_steps}"
-        date_time = datetime.fromtimestamp(tradeDetails['timestamp'])  # Convert to UTC datetime
-        formatted_date = date_time.strftime('%Y-%m-%d %H:%M:%S')
-        trade_message = (
-            f"*Trade Details(Escrow)*\n"
-            f"━━━━⍟𝗘𝘀𝗰𝗿𝗼𝘄 𝗦𝗵𝗶𝗲𝗹𝗱⍟━━━━\n\n"
-            f"*Timestamp:* {formatted_date}\n"
-            f"*Buyer:* {tradeDetails['buyer_username']} (`{tradeDetails['buyer']}`)\n"
-            f"*Seller:* {tradeDetails['seller_username']} (`{tradeDetails['seller']}`)\n"
-        )
-        if tradeDetails['sellerAddress'] != '':
-                trade_message += f"*Seller Address:* `{tradeDetails['sellerAddress']}`\n\n"
-        if tradeDetails['brokerTrade']:
-            trade_message += f"*Broker:* {tradeDetails['broker_username']} (`{tradeDetails['broker']}`)\n"
-            
-            if tradeDetails['brokerAddress'] != '':
-                trade_message += f"*Broker Address:* `{tradeDetails['brokerAddress']}`\n\n"
-
-        trade_message += f"*Amount:* {tradeDetails['tradeAmount']} {tradeDetails['currency']}\n"
-        if tradeDetails['fee']>0:
-            trade_message += f"*Escrow Fee:* {tradeDetails['fee']} {tradeDetails['currency']} ({tradeDetails['fee_percentage']*100}%)\n"
-        if tradeDetails['brokerTrade']:
-            trade_message += f"*Broker Fee:* {tradeDetails['broker_fee']} {tradeDetails['currency']} ({tradeDetails['broker_fee_percentage']*100}%)\n"
-        trade_message += (
-            f"*Status:* {tradeDetails['status']}\n"
-            f"*Steps:* {step_status}\n\n"
-            f"━━━━⍟𝗘𝘀𝗰𝗿𝗼𝘄 𝗦𝗵𝗶𝗲𝗹𝗱⍟━━━━\n\n"
-            f"*Agreement:*\n{tradeDetails['tradeDetails']}"
-        )
-        
-        update.message.reply_text(trade_message, parse_mode=ParseMode.MARKDOWN)
-    elif selection.startswith("TXID"):
-        txDetails = bot_state.get_tx_var(selection)
-        if not txDetails:
-            update.message.reply_text("Item not found")
-            return
-        date_time = datetime.fromtimestamp(txDetails['timestamp'])  # Convert to UTC datetime
-        formatted_date = date_time.strftime('%Y-%m-%d %H:%M:%S')
-        item_message = (
-            f"*Item Details*\n"
-            f"━━━━⍟𝗘𝘀𝗰𝗿𝗼𝘄 𝗦𝗵𝗶𝗲𝗹𝗱⍟━━━━\n\n"
-            f"*Timestamp:* {formatted_date}\n"
-            f"*Buyer:* {txDetails['buyer_username']} (`{txDetails['buyer']}`)\n"
-            f"*Item ID:* `{txDetails['item_id']}`\n"
-            f"*Amount:* {txDetails['itemAmount']}\n"
-            f"*Price:* `{txDetails['tradeAmount']}` *{txDetails['currency']}*\n"
-            f"*Escrow Address:* `{txDetails['ourAddress']}`\n\n"
-            f"*Status:* {txDetails['status']}\n"
-            f"━━━━⍟𝗘𝘀𝗰𝗿𝗼𝘄 𝗦𝗵𝗶𝗲𝗹𝗱⍟━━━━\n"
-        )
-        
-        update.message.reply_text(item_message, parse_mode=ParseMode.MARKDOWN)
+        await update.message.reply_text(await trade_text(bot_state, selection, details), parse_mode=ParseMode.HTML)
     elif selection.startswith("ITEM"):
         itemDetails = bot_state.get_item_details(selection)
         if not itemDetails or len(itemDetails)<=2:
-            update.message.reply_text("Item not found")
+            await update.message.reply_text("Item not found")
             return
         item_message = (
             f"*Item Details*\n"
@@ -91,7 +96,7 @@ def execute(update: Update, context: CallbackContext,bot_state: GlobalState) -> 
             f"━━━━⍟𝗘𝘀𝗰𝗿𝗼𝘄 𝗦𝗵𝗶𝗲𝗹𝗱⍟━━━━\n"
         )
         
-        update.message.reply_text(item_message, parse_mode=ParseMode.MARKDOWN)
+        await update.message.reply_text(item_message, parse_mode=ParseMode.MARKDOWN)
 description = "Display Information about a trade or transaction"
 aliases = ['/tradeinfo', '/ti']
 enabled = False

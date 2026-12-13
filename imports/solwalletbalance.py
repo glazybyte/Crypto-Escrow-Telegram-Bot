@@ -10,20 +10,22 @@ def get_finalized_sol_balance(public_address: str, spl_token: str = None) -> flo
     if spl_token:
         mint_pubkey = Pubkey(base58.b58decode(spl_token))
         token_account_pubkey = get_associated_token_address(public_key, mint_pubkey)
-        response = client.get_token_account_balance(token_account_pubkey, commitment="finalized")
+        try:
+            response = client.get_token_account_balance(token_account_pubkey, commitment="finalized")
+        except Exception as e:
+            response = e
+        if 'could not find account' in str(response):
+            return [{"publicKey": public_address, "amount": Decimal(0)}, f"https://solscan.io/account/{public_address}"] # never received this token
+        if isinstance(response, Exception):
+            raise response
     else:
         response = client.get_balance(public_key, commitment="finalized")
-    amount = 0
-    if response and hasattr(response, 'value') and response.value is not None:
-        if spl_token:
-            if hasattr(response, 'message') and response.message =="Invalid param: could not find account":
-                return 0
-            else:
-                amount = Decimal(response.value.ui_amount_string)
-        else:
-            amount = (int(response.value) / Decimal(10**9))  # Convert lamports to SOL
+    if getattr(response, 'value', None) is None:
+        raise RuntimeError(f"Solana did not return a balance: {response}") # unknown is not the same as empty
+    if spl_token:
+        amount = Decimal(response.value.ui_amount_string)
     else:
-        amount = 0  
+        amount = (int(response.value) / Decimal(10**9))  # Convert lamports to SOL
     return [{"publicKey": public_address, "amount": amount}, f"https://solscan.io/account/{public_address}"]
 
 def get_sol_price():

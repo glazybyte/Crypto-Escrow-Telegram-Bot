@@ -8,7 +8,6 @@ from binascii import hexlify
 def generate_litecoin_wallet():
     mnemo = Mnemonic("english")
     mnemonic = mnemo.generate(strength=128)
-    print(f"Mnemonic: {mnemonic}")
     seed = mnemo.to_seed(mnemonic)
     seed_hex = hexlify(seed).decode()
     hdwallet = HDWallet(symbol=SYMBOL, use_default_path=False)
